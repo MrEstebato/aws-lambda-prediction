@@ -2,6 +2,9 @@ import { useMemo, useState } from "react";
 import "./App.css";
 import featureSummary from "../car_feature_summary.json";
 
+const API_URL =
+  "https://f0wgqaoonj.execute-api.us-east-1.amazonaws.com/default/esteban-act";
+
 type MinMax = {
   min: number;
   max: number;
@@ -88,14 +91,6 @@ function App() {
   const fields = useMemo<Field[]>(
     () => [
       {
-        key: "levy",
-        label: "Levy",
-        kind: "number",
-        min: summary.Levy.min,
-        max: summary.Levy.max,
-        step: 1,
-      },
-      {
         key: "manufacturer",
         label: "Manufacturer",
         kind: "autocomplete",
@@ -132,20 +127,6 @@ function App() {
         label: "Fuel type",
         kind: "autocomplete",
         options: summary["Fuel type"],
-      },
-      {
-        key: "engine_volume",
-        label: "Engine volume",
-        kind: "range",
-        min: summary["Engine volume"].min,
-        max: summary["Engine volume"].max,
-        step: 0.1,
-      },
-      {
-        key: "engine_turbo",
-        label: "Engine turbo",
-        kind: "autocomplete",
-        options: summary["Engine volume"].turbo,
       },
       {
         key: "mileage",
@@ -305,46 +286,64 @@ function App() {
       return acc;
     }, {});
 
+    const parseNumber = (value: string, fallback = 0) => {
+      const n = Number(value);
+      return Number.isFinite(n) ? n : fallback;
+    };
+
+    const parseDoors = (value: string) => {
+      const normalized = value.trim();
+      if (normalized === "04-May") return 4;
+      if (normalized === "02-Mar") return 2;
+      if (normalized === ">5") return 5;
+      return parseNumber(normalized, 4);
+    };
+
     const apiPayload = {
-      Levy: payload["Levy"],
       Manufacturer: payload["Manufacturer"],
       Model: payload["Model"],
-      "Prod. year": payload["Prod. year"],
+      "Prod. year": parseNumber(payload["Prod. year"], 2015),
       Category: payload["Category"],
       "Leather interior": payload["Leather interior"],
       "Fuel type": payload["Fuel type"],
-      "Engine volume": payload["Engine volume"],
-      Mileage: payload["Mileage"],
-      Cylinders: payload["Cylinders"],
+      "Engine volume": parseNumber(payload["Engine volume"], 2.0),
+      Mileage: parseNumber(payload["Mileage"], 0),
+      Cylinders: parseNumber(payload["Cylinders"], 4),
       "Gear box type": payload["Gear box type"],
       "Drive wheels": payload["Drive wheels"],
-      Doors: payload["Doors"],
+      Doors: parseDoors(payload["Doors"]),
       Wheel: payload["Wheel"],
       Color: payload["Color"],
-      Airbags: payload["Airbags"],
-      "Engine turbo": payload["Engine turbo"],
-      "Engine volume clean": payload["Engine volume"],
-      currency: "USD",
+      Airbags: parseNumber(payload["Airbags"], 0),
     };
 
     try {
       setIsPredicting(true);
 
-      const response = await fetch(
-        "https://f0wgqaoonj.execute-api.us-east-1.amazonaws.com/default/esteban-act",
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify(apiPayload),
+      const response = await fetch(API_URL, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
         },
-      );
+        body: JSON.stringify(apiPayload),
+      });
 
-      const result = await response.json();
+      let result: Record<string, unknown> = {};
+      try {
+        result = (await response.json()) as Record<string, unknown>;
+      } catch {
+        window.alert(
+          `API returned a non-JSON response (status ${response.status}).`,
+        );
+        return;
+      }
 
       if (!response.ok) {
-        window.alert(`API error: ${result?.error ?? "Unknown error"}`);
+        const apiError =
+          (typeof result?.error === "string" && result.error) ||
+          (typeof result?.message === "string" && result.message) ||
+          "Unknown error";
+        window.alert(`API error: ${apiError}`);
         return;
       }
 

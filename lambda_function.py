@@ -1,210 +1,174 @@
+"""
+Expected JSON body:
+{
+  "Manufacturer": "TOYOTA",
+  "Model": "Camry",
+  "Prod. year": 2015,
+  "Category": "Sedan",
+  "Leather interior": "Yes",
+  "Fuel type": "Petrol",
+  "Engine volume": 2.5,
+  "Mileage": 80000,
+  "Cylinders": 4,
+  "Gear box type": "Automatic",
+  "Drive wheels": "Front",
+  "Doors": 4,
+  "Wheel": "Left wheel",
+  "Color": "White",
+  "Airbags": 12
+}
+"""
+
 import json
-import pickle
-import os
-import importlib
-from io import BytesIO
-from pathlib import Path
-from typing import TYPE_CHECKING, Tuple
-from urllib.parse import urlparse
+import re
+import traceback
 
-if TYPE_CHECKING:
-    import pandas as pd
+# ─── Load model on cold start ────────────────────────────
+MODEL_PATH = "/opt/model_export.json"
 
-MODEL_PATH = Path(__file__).resolve().parent / "price_model.pkl"
-MODEL_S3_URL = os.environ.get(
-    "MODEL_S3_URL",
-    "https://esteban-s3-bucket.s3.us-east-1.amazonaws.com/price_model.pkl",
-)
+_model = None
 
-AWS_INFO_PATH = Path(
-    os.environ.get("AWS_INFO_PATH", str(Path(__file__).resolve().parent / "aws-info.json"))
-)
 
-_BOTO3 = None
-S3_CLIENT = None
-_AWS_INFO = None
+def _load_model():
+    global _model
+    if _model is None:
+        with open(MODEL_PATH, "r") as f:
+            _model = json.load(f)
+    return _model
+
+
+# ─── Pure-Python tree prediction ─────────────────────────
+
+def _predict_tree(tree: dict, features: list[float]) -> float:
+    """Traverse a single decision tree and return the leaf value."""
+    node = 0
+    while True:
+        left = tree["children_left"][node]
+        right = tree["children_right"][node]
+        # Leaf node (sklearn uses -1 for no child)
+        if left == -1:
+            return tree["value"][node]
+        # Traverse
+        if features[tree["feature"][node]] <= tree["threshold"][node]:
+            node = left
+        else:
+            node = right
+
+
+def _predict_gbr(model: dict, features: list[float]) -> float:
+    """Full GradientBoostingRegressor prediction using exported JSON model."""
+    # Scale features: (x - mean) / scale
+    mean = model["scaler"]["mean"]
+    scale = model["scaler"]["scale"]
+    scaled = [(features[i] - mean[i]) / scale[i] for i in range(len(features))]
+
+    # GBR prediction: init + learning_rate * sum(tree_predictions)
+    prediction = model["init_value"]
+    lr = model["learning_rate"]
+    for tree in model["trees"]:
+        prediction += lr * _predict_tree(tree, scaled)
+
+    return prediction
+
+
+# ─── Feature parsing helpers ─────────────────────────────
+
+_ENGINE_RE = re.compile(r"^(\d+(?:\.\d+)?)\s*(Turbo)?$", re.IGNORECASE)
+
+DOORS_MAP = {"04-May": 4, "02-Mar": 2, ">5": 5}
+
+
+def _parse_engine(val):
+    s = str(val).strip()
+    m = _ENGINE_RE.match(s)
+    if m:
+        return float(m.group(1)), int(m.group(2) is not None)
+    try:
+        return float(s), 0
+    except (ValueError, TypeError):
+        return 2.0, 0
+
+
+def _parse_mileage(val):
+    s = str(val).strip().lower().replace("km", "").strip()
+    try:
+        return int(float(s))
+    except (ValueError, TypeError):
+        return 0
+
+
+def _parse_doors(val):
+    if isinstance(val, (int, float)):
+        return int(val)
+    return DOORS_MAP.get(str(val).strip(), 4)
+
+
+def _parse_leather(val):
+    if isinstance(val, bool):
+        return int(val)
+    return 1 if str(val).strip().lower() in ("yes", "true", "1") else 0
+
+
+# ─── Handler ─────────────────────────────────────────────
 
 CORS_HEADERS = {
-    "Content-Type": "application/json",
     "Access-Control-Allow-Origin": "*",
-    "Access-Control-Allow-Headers": "Content-Type,Authorization",
-    "Access-Control-Allow-Methods": "OPTIONS,POST",
+    "Access-Control-Allow-Headers": "Content-Type",
+    "Access-Control-Allow-Methods": "OPTIONS,POST,GET",
 }
 
-
-def _parse_s3_url(s3_url: str) -> Tuple[str, str]:
-    parsed = urlparse(s3_url)
-    if parsed.scheme not in {"http", "https"}:
-        raise ValueError("MODEL_S3_URL must be a valid http/https S3 URL")
-
-    host = parsed.netloc
-    if not host.endswith("amazonaws.com") or ".s3." not in host:
-        raise ValueError("MODEL_S3_URL must point to an Amazon S3 object")
-
-    bucket = host.split(".s3.")[0]
-    key = parsed.path.lstrip("/")
-
-    if not bucket or not key:
-        raise ValueError("Could not extract bucket/key from MODEL_S3_URL")
-
-    return bucket, key
-
-
-def _load_aws_info() -> dict:
-    global _AWS_INFO
-    if _AWS_INFO is not None:
-        return _AWS_INFO
-
-    if not AWS_INFO_PATH.exists():
-        _AWS_INFO = {}
-        return _AWS_INFO
-
-    with open(AWS_INFO_PATH, "r", encoding="utf-8") as f:
-        aws_info = json.load(f)
-
-    # En Lambda se recomienda IAM Role; este JSON queda solo para config no sensible.
-    auth_mode = str(aws_info.get("auth_mode", "iam")).lower()
-    if auth_mode != "iam":
-        raise ValueError("aws-info.json only supports auth_mode='iam' for Lambda deployments")
-
-    _AWS_INFO = aws_info
-    return _AWS_INFO
-
-
-def _get_s3_client():
-    global _BOTO3, S3_CLIENT
-    if S3_CLIENT is not None:
-        return S3_CLIENT
-
-    if _BOTO3 is None:
-        try:
-            _BOTO3 = importlib.import_module("boto3")
-        except ImportError as exc:
-            raise RuntimeError(
-                "boto3 is not available. Install it locally or run in AWS Lambda runtime."
-            ) from exc
-
-    aws_info = _load_aws_info()
-    region_name = aws_info.get("region_name") or os.environ.get("AWS_REGION")
-
-    if region_name:
-        S3_CLIENT = _BOTO3.client("s3", region_name=region_name)
-    else:
-        S3_CLIENT = _BOTO3.client("s3")
-    return S3_CLIENT
-
-NUMERIC_FEATURES = {
-    "Levy",
-    "Prod. year",
-    "Mileage",
-    "Cylinders",
-    "Airbags",
-    "Engine volume clean",
-}
-
-_MODEL = None
-
-
-def _get_model():
-    global _MODEL
-    if _MODEL is None:
-        if MODEL_S3_URL:
-            s3_client = _get_s3_client()
-            bucket, key = _parse_s3_url(MODEL_S3_URL)
-
-            try:
-                response = s3_client.get_object(Bucket=bucket, Key=key)
-                model_bytes = response["Body"].read()
-                _MODEL = pickle.load(BytesIO(model_bytes))
-            except Exception as exc:
-                raise RuntimeError(f"Failed to fetch model from S3: {str(exc)}") from exc
-        else:
-            # Fallback local para pruebas locales cuando no hay vars de entorno de S3.
-            with open(MODEL_PATH, "rb") as f:
-                _MODEL = pickle.load(f)
-    return _MODEL
-
-
-def _response(status_code: int, body: dict):
-    return {
-        "statusCode": status_code,
-        "headers": CORS_HEADERS,
-        "body": json.dumps(body),
-    }
-
-
-def _parse_event_payload(event: dict) -> dict:
-    body = event.get("body")
-    if isinstance(body, str):
-        body = json.loads(body)
-    elif body is None:
-        body = event
-
-    if not isinstance(body, dict):
-        raise ValueError("Request body must be a JSON object")
-
-    return body
-
-
-def _build_input_dataframe(payload: dict, model):
-    try:
-        pd = importlib.import_module("pandas")
-    except ImportError as exc:
-        raise RuntimeError(
-            "pandas is required for prediction input processing. Add pandas to the Lambda package/layer."
-        ) from exc
-
-    feature_names = list(getattr(model, "feature_names_in_", []))
-
-    if not feature_names:
-        raise ValueError("Loaded model does not expose feature names")
-
-    missing = [col for col in feature_names if col not in payload]
-    if missing:
-        raise ValueError(f"Missing required fields: {missing}")
-
-    row = {col: payload[col] for col in feature_names}
-    df_input = pd.DataFrame([row])
-
-    for col in feature_names:
-        if col in NUMERIC_FEATURES:
-            df_input[col] = pd.to_numeric(df_input[col], errors="coerce")
-
-    return df_input
 
 def lambda_handler(event, context):
+    # CORS preflight
+    if event.get("httpMethod") == "OPTIONS":
+        return {"statusCode": 200, "headers": CORS_HEADERS, "body": ""}
+
     try:
-        http_method = (
-            event.get("httpMethod")
-            or event.get("requestContext", {}).get("http", {}).get("method")
-            or ""
-        )
+        model = _load_model()
 
-        if http_method.upper() == "OPTIONS":
-            return {
-                "statusCode": 200,
-                "headers": CORS_HEADERS,
-                "body": json.dumps({"ok": True}),
-            }
+        # Parse body
+        body = event.get("body", "{}")
+        if isinstance(body, str):
+            body = json.loads(body)
 
-        payload = _parse_event_payload(event)
-        model = _get_model()
-        df_input = _build_input_dataframe(payload, model)
+        engine_vol, turbo = _parse_engine(body.get("Engine volume", 2.0))
 
-        predicted_price = float(model.predict(df_input)[0])
+        # ── Encode categoricals ──
+        row = {}
+        for col in model["categorical_cols"]:
+            raw = str(body.get(col, "Unknown"))
+            classes = model["encoders"][col]["classes"]
+            if raw in classes:
+                row[col] = classes.index(raw)
+            else:
+                row[col] = 0  # fallback for unseen category
 
-        return _response(
-            200,
-            {
-                "predicted_price": predicted_price,
-                "currency": payload.get("currency", "unknown"),
-            },
-        )
-    except FileNotFoundError:
-        return _response(500, {"error": f"Model file not found: {MODEL_PATH.name}"})
-    except RuntimeError as e:
-        return _response(500, {"error": str(e)})
-    except ValueError as e:
-        return _response(400, {"error": str(e)})
+        # ── Numeric features ──
+        row["Levy"] = float(body.get("Levy", 0))
+        row["Prod. year"] = int(body.get("Prod. year", 2015))
+        row["Engine volume"] = engine_vol
+        row["Mileage"] = _parse_mileage(body.get("Mileage", 0))
+        row["Cylinders"] = float(body.get("Cylinders", 4))
+        row["Airbags"] = int(body.get("Airbags", 0))
+        row["Leather interior"] = _parse_leather(body.get("Leather interior", "No"))
+        row["Doors"] = _parse_doors(body.get("Doors", 4))
+        row["Turbo"] = turbo
+
+        # Assemble feature vector in training order
+        features = [float(row[c]) for c in model["feature_cols"]]
+
+        predicted = _predict_gbr(model, features)
+
+        return {
+            "statusCode": 200,
+            "headers": CORS_HEADERS,
+            "body": json.dumps({"predicted_price": round(predicted, 2)}),
+        }
+
     except Exception as e:
-        return _response(500, {"error": f"Unexpected error: {str(e)}"})
+        traceback.print_exc()
+        return {
+            "statusCode": 500,
+            "headers": CORS_HEADERS,
+            "body": json.dumps({"error": str(e)}),
+        }
